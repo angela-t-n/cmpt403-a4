@@ -4,23 +4,31 @@ import ipaddress
 # the library that was suggested
 from scapy.all import IP, ICMP, TCP, rdpcap
 
-DEBUG_PRINTS = True
+DEBUG_PRINTS = False
 
 SUBNET = ipaddress.ip_network("192.168.122.0/24")
-SUBNET_BROADCAST = str(SUBNET.broadcast_address)  # "192.168.122.255"
 LIMITED_BROADCAST = "255.255.255.255"
 
 # followng the format on the guide
 def outputResult(resArr, fileName):
     # might as well write it to a file too
-    with open(fileName, "w") as file:
+    # only if on debug mode tho cuz it's not part of the assignment
+    # what if they run it on a machine that doesn't let you make files :sob:
+    if DEBUG_PRINTS:
+        with open(fileName, "w") as file:
+            for num, res in enumerate(resArr):
+                currline = f"{num + 1} {res}"
+                file.write(currline + "\n")
+                # print it out
+                print(currline)
+
+            file.close()
+    else:
+        # does not write to a file, only outputs to terminal
         for num, res in enumerate(resArr):
-            currline = f"{num} {res}"
-            file.write(currline + "\n")
+            currline = f"{num + 1} {res}"
             # print it out
             print(currline)
-
-        file.close()
 
 
 
@@ -67,7 +75,6 @@ def InEgressFiltering(packets_arr) -> list[str]:
             #for debuging
             # res += f'\t ---> {src_ip_addr} | {dst_ip_addr} | {SUBNET}'
             resultsArr.append(res)
-
     return resultsArr
 #endregion
 
@@ -113,20 +120,51 @@ Notes: Ping of Death
     - i guess check the fragment offset + the total length of the packet 
 
     - https://toastersecurity.blogspot.com/2015/12/dos-101-ping-of-death.html following that stack overflow article
+
+    - using a lot of debug prints, i was able to see that 302 starts as a packet with an icmp layer
+    - the rest of the fragments DONT have an icmp layer, but it has proto == 1 at least.
+    - therefore, for simplicity, i'll check for proto == 1, but not using the haslayer(icmp)
+    - that is needed for smurf attacks though?
 """
-def checkPingOfDeath(packet):
+def checkifPingOfDeath(packet) -> bool:
     # check if toooo big
     totalOffset = (packet[IP].frag * 8) + packet[IP].len
     if (totalOffset > 65535):
-        return False
+        return True
 
     # got past that check, so it's an ok packet for this regard
-    return True
+    return False
 
 """
 Notes: Smurf attacks
-    - Basically spoofs 
+    - Basically spoofs your ip or broadcast and does the same thing
+    - but locally!
 """
+def checkifSmurf(packet) -> bool:
+    # this one needs to have an icmp layer and be an echo
+    if(packet.haslayer(ICMP) and packet[ICMP].type == 8):
+        # get the ips
+        src_ip = ipaddress.ip_address(packet[IP].src)
+        dst_ip = ipaddress.ip_address(packet[IP].dst)
+
+        # check if these match any of our subnet ips
+
+        # 1. directed broadcast to our subnet (192.168.122.255)
+        if dst_ip == SUBNET.broadcast_address:
+            return True
+
+        # 2. spoofed source inside our subnet sent to a broadcast address
+        # (limited broadcast or subnet-style .255 broadcast)
+        is_broadcast_dst = (
+            str(dst_ip) == "255.255.255.255" or str(dst_ip).endswith(".255")
+        )
+        if (src_ip in SUBNET) and is_broadcast_dst:
+            return True
+
+
+    # got past all the checks
+    return False
+
 
 def twoPingFiltering(packets_arr) -> list[str]:
     resultsArr = []
@@ -135,22 +173,48 @@ def twoPingFiltering(packets_arr) -> list[str]:
         # base case: if there isn't an ip, then it automatically passes it
         if not (packet.haslayer(IP)):
             res = "yes"
+            resultsArr.append(res)
+            continue
 
+        # has an ip layer, therefore:
+        # check if this is even of type ICMP or part of an ICMP fragmented packet
+        if  (packet[IP].proto != 1):
+            res = "yes"
+            resultsArr.append(res)
+            continue
+
+        # is an ICMP or one of its fragmented packets, 
+        # we must check for smurf attacks and pings of death now
+        if(checkifPingOfDeath(packet) or checkifSmurf(packet)):
+            res = "no"
         else:
-            # has an ip layer, therefore:
-            # check if this is even of type ICMP
-            if (packet[IP].proto != 1):
-                # not an ICMP, just let it through
-                res = "yes"
-            else:
-                # is an ICMP, we must check
-                res = "ICMP"
+            # happy :)
+            res = "yes"
+
+        # debug prints
+        # if(checkifPingOfDeath(packet)):
+        #     res = "ping of death"
+
+        # elif(checkifSmurf(packet)):
+        #     res = "smurfed"
+
+        # else:
+        #     # is good
+        #     res = "cool"
+
+        # if(packet.haslayer(ICMP)):
+        #     res += " --> has icmp layer"
+
+        # if(packet.haslayer(ICMP) and packet[ICMP].type == 8):
+        #     res += " --> has type 8: echo request"
+
+        # src_ip = ipaddress.ip_address(packet[IP].src)
+        # dst_ip = ipaddress.ip_address(packet[IP].dst)
+        # res += f'\t ---> {src_ip} | {dst_ip}'
 
         # append at the end
         resultsArr.append(res)
-        
     return resultsArr
-
 #endregion
 
 
@@ -180,7 +244,196 @@ Hints: ===
   application without affecting the current connection.
 - You need to allow multiple IPs to maintain up to 10 half-open connections each
   — they do not interfere with each other.
+
+Notes:
+- https://en.wikipedia.org/wiki/SYN_flood
+- i guess we need to keep track of the source ip from outside and how many
+  connections it has open, and increment or decrement that
+- the moment it surpasses that count of 10 half opens, 
+  attempts above 10 should be "no"
+- a full connection attempt is:
+    1. outside -> inside    -- to attempt to connect (1st half)
+    2. inside -> that outside   -- declaring it has been seen and is bueno (2nd half)
 """
+def synFloodFiltering(packets_arr) -> list[str]:
+    resultsArr = []
+    # key: (external IP, internal IP, external port, internal port)
+    # turns out that it's EACH ip, so internal and external seperate kinda
+    # value: connection state
+    connections = {}
+
+    # key: either external or internal key (ip and port)
+    # value: count of how many times we've "seen" this
+    half_opens = {}
+
+    subnet = ipaddress.ip_network("192.168.122.0/24")
+
+    for packet in packets_arr:
+        res = "yes" # must be yes by default for this
+
+        if not packet.haslayer(IP):
+            res = "yes" #+ " - non ip"
+            resultsArr.append(res)
+            continue
+
+        if not packet.haslayer(TCP):
+            res = "yes" #+ " - non tcp"
+            resultsArr.append(res)
+            continue
+
+        ip = packet[IP]
+        src_ip = ipaddress.ip_address(ip.src)
+        dst_ip = ipaddress.ip_address(ip.dst)
+
+        # Is this packet entering or leaving our subnet?
+        incoming_pkt = (src_ip not in subnet) and (dst_ip in subnet)
+        outgoing_pkt = (src_ip in subnet) and (dst_ip not in subnet)
+
+        if not incoming_pkt and not outgoing_pkt:
+            res = "yes" #+ " - internal tcp"
+            resultsArr.append(res)
+            continue
+
+        # normalize the connection key so both directions
+        # refer to the same connection, as the src and dst switch around
+        # depending on which way they are
+        # ports also matter in this case
+        # https://stackoverflow.com/questions/69923380/python-scapy-tcp-syn-and-tcp-port 
+        tcp = packet[TCP]
+        src_port = tcp.sport
+        dst_port = tcp.dport
+
+        if incoming_pkt:
+            key = (str(src_ip), str(dst_ip), src_port, dst_port)
+
+            external_key = (str(src_ip), src_port)
+            internal_key = (str(dst_ip), dst_port)
+        else:
+            key = (str(dst_ip), str(src_ip), dst_port, src_port)
+
+            external_key = (str(dst_ip), dst_port)
+            internal_key = (str(src_ip), src_port)
+
+        # now perform checks on this package to see what type of
+        # connection it is, an where in the process
+        # https://stackoverflow.com/questions/20429674/get-tcp-flags-with-scapy 
+        flags = packet[TCP].flags
+        FIN = 0x01
+        SYN = 0x02
+        RST = 0x04
+        PSH = 0x08
+        ACK = 0x10
+        URG = 0x20
+        ECE = 0x40
+        CWR = 0x80
+
+        resFlags = f"[raw flags: {flags}]"
+
+        # 1. new incoming SYN packet!!
+        if (incoming_pkt 
+            and (flags & SYN) 
+            and not (flags & ACK)):
+            # remidner:
+            """
+                Any attempt to open a new connection between two TCP ports
+                while a connection already exists will be completely ignored
+                by the application without affecting the current connection.
+            """
+            # therefore, i guess skip any incoming requests that have been seen
+            # with the same key, signifying that a new attempt as come
+            resFlags = "SYN"
+            
+            if ((key in connections) 
+                and not (connections[key] == "TERMINATED BY FIN OR RST")):
+                resFlags += " [DUPLICATE SYN CONNECTION ATTEMPT]"
+
+            else:
+                # count all the half-open connections belonging to both of these IPs.
+                if external_key not in half_opens:
+                    half_opens[external_key] = 0
+
+                if internal_key not in half_opens:
+                    half_opens[internal_key] = 0
+
+                external_half_open = half_opens.get(external_key)
+                internal_half_open = half_opens.get(internal_key)
+    
+                if ((external_half_open >= 10) or (internal_half_open >= 10)):
+                    resFlags += f" [MORE THAN 10 HALF OPEN, VAL: [ex: {external_half_open} in: {internal_half_open}]]"
+                    res = "no"
+                    
+                else:
+                    resFlags += f" [prev half-opened: [ex: {external_half_open} in: {internal_half_open}]]"
+                    connections[key] = "SYN_SENT"
+                    half_opens[external_key] += 1
+                    half_opens[internal_key] += 1
+
+        # 2. outgoing SYN acknowledgement from local
+        elif (outgoing_pkt and (flags & SYN) and (flags & ACK)):
+            resFlags = "SYN_ACK"
+
+            if key in connections:
+                connections[key] = "SYN_ACK_SENT"
+
+        # 3. incoming ACK packet 
+        elif (incoming_pkt and (flags & ACK) and not (flags & SYN)):
+            resFlags = "ACK"
+
+            if key in connections:
+                if connections[key] == "SYN_ACK_SENT":
+                    connections[key] = "ESTABLISHED"
+
+                    # no longer half open! :D
+                    half_opens[external_key] -= 1
+                    half_opens[internal_key] -= 1
+
+                    # idk if we'd ever get negatives but im scared soooo
+                    external_half_open = half_opens.get(external_key)
+                    if (external_half_open < 0):
+                        half_opens[external_key] = 0
+
+                    
+                    internal_half_open = half_opens.get(internal_key)
+                    if (internal_half_open < 0):
+                        half_opens[internal_key] = 0
+
+        
+        # 4. connection termination from RST or FIN
+        elif ((flags & RST) or (flags & FIN)):
+            if (flags & RST):
+                resFlags = "RST"
+            elif (flags & FIN):
+                resFlags = "FIN"
+
+            # only really care about the connections we have allowed in through syn
+            if (key in connections):
+                # Only decrement if it was still half-open and 
+                # didn't get a chance to establish
+                if connections[key] != "ESTABLISHED":
+                    half_opens[external_key] -= 1
+                    half_opens[internal_key] -= 1
+
+                    # idk if we'd ever get negatives but im scared soooo
+                    external_half_open = half_opens.get(external_key)
+                    if (external_half_open < 0):
+                        half_opens[external_key] = 0
+
+                    
+                    internal_half_open = half_opens.get(internal_key)
+                    if (internal_half_open < 0):
+                        half_opens[internal_key] = 0
+
+                connections[key] = "TERMINATED BY FIN OR RST"
+
+        # debug prints
+        # external_half_open = half_opens.get(external_key)
+        # internal_half_open = half_opens.get(internal_key)
+        # res += f' ---> [{src_ip} | {dst_ip}]\t type: {resFlags}\t connection value:{connections.get(key)}\t key: {key}\t half-opened: [ex: {external_half_open} exkey:{external_key} | in: {internal_half_open} inkey:{internal_key}]'
+
+        resultsArr.append(res)
+    return resultsArr
+# i got too lazy to seperate this out into its own helper functions
+# so much code.......
 #endregion
 
 #region Main
@@ -188,7 +441,7 @@ if __name__ == "__main__":
     op = sys.argv[1]
     testFile = sys.argv[2]
 
-    print(f'[Main]: Option: [{op}] testFile: [{testFile}]')
+    if DEBUG_PRINTS: print(f'[Main]: Option: [{op}] testFile: [{testFile}]')
 
     # Base case: not an option
     if ((op != "-i") and (op != "-j") and (op != "-k")):
@@ -206,12 +459,15 @@ if __name__ == "__main__":
     print(packets_arr)
 
     results = []
-    fileName = "temp.txt"
+    fileName = "atn12-cmpt403-a4-output.txt"
     if(op == "-i"):
         results = InEgressFiltering(packets_arr)
 
     if(op == "-j"):
-            results = InEgressFiltering(packets_arr)
+        results = twoPingFiltering(packets_arr)
+
+    if(op == "-k"):
+            results = synFloodFiltering(packets_arr)
 
     outputResult(results, fileName)
 
